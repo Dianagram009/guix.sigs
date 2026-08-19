@@ -108,31 +108,146 @@ fn main() {
     check_attestations(atts, builder_keys).unwrap_or_else(|e| panic!("ci check failed:\n\n{e}\n\n"));
 }
 
-#[test]
-fn test_check() {
-    assert_eq!(check("M README.md"), Ok((vec![], HashSet::new())));
-    assert_eq!(
-        check("B 22.0/user/all.SHA256SUMS").unwrap_err(),
-        "File status for attestation is not 'A' (for add): 'B' '22.0/user/all.SHA256SUMS'"
-    );
-    assert_eq!(
-        check("A 22.0/user/all.SHA256SUMS\nA 22.0/user/all.SHA256SUMS.ask").unwrap_err(),
-        "Added unknown file '22.0/user/all.SHA256SUMS.ask'"
-    );
-    assert_eq!(
-        check("A 22.0/user/all.SHA256SUMS").unwrap_err(),
-        "Missing SHA256SUMS.asc or SHA256SUMS file in 22.0/user/all.SHA256SUMS"
-    );
-    assert_eq!(
-        check("A 22.0/user/all.SHA256SUMS\nA 22.0/user/all.SHA256SUMS.asc"),
-        Ok((vec!["22.0/user/all.SHA256SUMS"], HashSet::new()))
-    );
-    assert_eq!(
-        check("B builder-keys/user.gpg").unwrap_err(),
-        "File status for builder key is not 'A' (for add) or 'M' (for modified): 'B' 'builder-keys/user.gpg'",
-    );
-    assert_eq!(
-        check("M builder-keys/user.gpg"),
-        Ok((vec![], HashSet::from(["builder-keys/user.gpg"])))
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_check() {
+        assert_eq!(check("M README.md"), Ok((vec![], HashSet::new())));
+        assert_eq!(
+            check("B 22.0/user/all.SHA256SUMS").unwrap_err(),
+            "File status for attestation is not 'A' (for add): 'B' '22.0/user/all.SHA256SUMS'"
+        );
+        assert_eq!(
+            check("A 22.0/user/all.SHA256SUMS\nA 22.0/user/all.SHA256SUMS.ask").unwrap_err(),
+            "Touched unknown file '22.0/user/all.SHA256SUMS.ask'"
+        );
+        assert_eq!(
+            check("A 22.0/user/all.SHA256SUMS").unwrap_err(),
+            "Missing SHA256SUMS.asc or SHA256SUMS file in 22.0/user/all.SHA256SUMS"
+        );
+        assert_eq!(
+            check("A 22.0/user/all.SHA256SUMS\nA 22.0/user/all.SHA256SUMS.asc"),
+            Ok((vec!["22.0/user/all.SHA256SUMS"], HashSet::new()))
+        );
+        assert_eq!(
+            check("B builder-keys/user.gpg").unwrap_err(),
+            "File status for builder key is not 'A' (for add) or 'M' (for modified): 'B' 'builder-keys/user.gpg'",
+        );
+        assert_eq!(
+            check("M builder-keys/user.gpg"),
+            Ok((vec![], HashSet::from(["builder-keys/user.gpg"])))
+        );
+    }
+
+    #[test]
+    fn test_check_ignored_paths() {
+        assert_eq!(
+            check("M contrib/touched-files-check/src/main.rs\nA .github/workflows/lint.yml\nM README.md"),
+            Ok((vec![], HashSet::new()))
+        );
+    }
+
+    #[test]
+    fn test_check_empty_diff() {
+        assert_eq!(check(""), Ok((vec![], HashSet::new())));
+    }
+
+    #[test]
+    fn test_check_multiple_attestations_are_all_returned() {
+        let (mut atts, keys) = check(concat!(
+            "A 22.0/user/all.SHA256SUMS\n",
+            "A 22.0/user/all.SHA256SUMS.asc\n",
+            "A 22.0/user/noncodesigned.SHA256SUMS\n",
+            "A 22.0/user/noncodesigned.SHA256SUMS.asc\n",
+            "A builder-keys/user.gpg\n",
+        ))
+        .unwrap();
+        atts.sort();
+        assert_eq!(
+            atts,
+            vec![
+                "22.0/user/all.SHA256SUMS",
+                "22.0/user/noncodesigned.SHA256SUMS"
+            ]
+        );
+        assert_eq!(keys, HashSet::from(["builder-keys/user.gpg"]));
+    }
+
+    #[test]
+    fn test_check_signature_without_attestation() {
+        assert_eq!(
+            check("A 22.0/user/all.SHA256SUMS.asc").unwrap_err(),
+            "Missing SHA256SUMS.asc or SHA256SUMS file in 22.0/user/all.SHA256SUMS"
+        );
+    }
+
+    #[test]
+    fn test_check_unexpected_paths() {
+        for file in [
+            "22.0/all.SHA256SUMS",
+            "22.0/user/nested/all.SHA256SUMS",
+            "22.0/user/all.SHA256SUMS.gpg",
+            "builder-keys/nested/user.gpg",
+            "builder-keys/user.asc",
+            "CONTRIBUTING.md",
+        ] {
+            assert_eq!(
+                check(&format!("A {file}")).unwrap_err(),
+                format!("Touched unknown file '{file}'")
+            );
+        }
+    }
+
+    #[test]
+    fn test_check_reports_bad_status_of_second_file() {
+        assert_eq!(
+            check("A 22.0/user/all.SHA256SUMS\nM 22.0/user/all.SHA256SUMS.asc").unwrap_err(),
+            "File status for attestation is not 'A' (for add): 'M' '22.0/user/all.SHA256SUMS.asc'"
+        );
+    }
+
+    #[test]
+    fn test_check_deleted_builder_key() {
+        assert_eq!(
+            check("D builder-keys/user.gpg").unwrap_err(),
+            "File status for builder key is not 'A' (for add) or 'M' (for modified): 'D' 'builder-keys/user.gpg'"
+        );
+    }
+
+    #[test]
+    fn test_check_status_columns_are_split_on_any_whitespace() {
+        assert_eq!(
+            check("A\t22.0/user/all.SHA256SUMS\nA\t22.0/user/all.SHA256SUMS.asc"),
+            Ok((vec!["22.0/user/all.SHA256SUMS"], HashSet::new()))
+        );
+    }
+
+    #[test]
+    fn test_check_attestations_rejects_extra_builder_key() {
+        assert_eq!(
+            check_attestations(vec![], HashSet::from(["builder-keys/user.gpg"])).unwrap_err(),
+            "Added builder keys without new attestation. Extra keys: 'builder-keys/user.gpg'"
+        );
+    }
+
+    #[test]
+    fn test_check_attestations_without_touched_files() {
+        assert_eq!(check_attestations(vec![], HashSet::new()), Ok(()));
+    }
+
+    #[test]
+    fn test_check_attestations_missing_builder_key() {
+        let err = check_attestations(vec!["22.0/no-such-builder/all.SHA256SUMS"], HashSet::new())
+            .unwrap_err();
+        assert!(
+            err.starts_with("Builder key not found for attestation."),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("Key: 'builder-keys/no-such-builder.gpg'"),
+            "unexpected error: {err}"
+        );
+    }
 }
