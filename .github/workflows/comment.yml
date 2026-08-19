@@ -28,14 +28,34 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             const fs = require('fs');
-            let issue_number = Number(fs.readFileSync('./issue-number', 'utf8').trim());
-            let comment = fs.readFileSync('./comment', 'utf8').trim();
 
+            // The artifact is produced by a workflow run on untrusted pull
+            // request code, so its contents must not be trusted. Only accept
+            // the issue number if it belongs to a pull request whose head
+            // commit is the one the summary was generated for.
+            const headSha = context.payload.workflow_run.head_sha;
+            const issue_number = Number(fs.readFileSync('./issue-number', 'utf8').trim());
+            if (!Number.isSafeInteger(issue_number) || issue_number <= 0) {
+              core.setFailed(`Invalid issue number in artifact: '${issue_number}'`);
+              return;
+            }
+
+            const pr = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: issue_number,
+            });
+            if (pr.data.head.sha !== headSha) {
+              core.setFailed(`Pull request #${issue_number} head '${pr.data.head.sha}' does not match workflow run head '${headSha}'`);
+              return;
+            }
+
+            const comment = fs.readFileSync('./comment', 'utf8').trim();
             if (comment.length > 0) {
-              github.rest.issues.createComment({
+              await github.rest.issues.createComment({
                 issue_number: issue_number,
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                body: "${{ github.event.pull_request.head.sha }}\n\n" + comment
+                body: headSha + "\n\n" + comment
               });
             }
