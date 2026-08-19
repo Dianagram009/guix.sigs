@@ -1,14 +1,60 @@
 use std::collections::{HashMap, HashSet};
 
+/// Path of the detached signature belonging to an attestation.
+fn sig_path(att: &str) -> String {
+    format!("{att}.asc")
+}
+
+/// Common suffix identifying the attestation and key an error refers to.
+fn att_context(att: &str, builder_key: &str) -> String {
+    format!("Attestation: '{att}', Key: '{builder_key}'")
+}
+
+/// Human readable description of a git diff file status.
+fn status_description(status: &str) -> String {
+    let meaning = match status {
+        "A" => "for add",
+        "M" => "for modified",
+        _ => return format!("'{status}'"),
+    };
+    format!("'{status}' ({meaning})")
+}
+
+/// Ensure a touched file has one of the statuses allowed for its kind.
+fn check_status(status: &str, file: &str, kind: &str, allowed: &[&str]) -> Result<(), String> {
+    if allowed.contains(&status) {
+        return Ok(());
+    }
+    let allowed = allowed
+        .iter()
+        .map(|s| status_description(s))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    Err(format!(
+        "File status for {kind} is not {allowed}: '{status}' '{file}'"
+    ))
+}
+
+/// Text of a capture group that the regex guarantees to be present.
+fn capture<'a>(captures: &regex::Captures<'a>, group: usize) -> &'a str {
+    captures.get(group).unwrap().as_str()
+}
+
+/// Abort with a message that CI surfaces to the contributor.
+fn or_fail<T>(result: Result<T, String>) -> T {
+    result.unwrap_or_else(|e| panic!("ci check failed:\n\n{e}\n\n"))
+}
+
 fn check_attestations(atts: Vec<&str>, mut keys: HashSet<&str>) -> Result<(), String> {
     for att in atts {
         let mut ctx = gpgme::Context::from_protocol(gpgme::Protocol::OpenPgp).expect("gpgme error");
         let builder = att.split('/').nth(1).unwrap();
         let builder_key = format!("builder-keys/{builder}.gpg");
+        let context = att_context(att, &builder_key);
         keys.remove(&builder_key as &str);
         let builder_key_file = std::fs::File::open(&builder_key)
-            .map_err(|e| format!("Builder key not found for attestation. Attestation: '{att}', Key: '{builder_key}', Error: '{e}'.\nHelp: Run 'gpg --export --armor {builder} > {builder_key} && git add {builder_key}'"))?;
-        for file in [&builder_key, att, &format!("{att}.asc")] {
+            .map_err(|e| format!("Builder key not found for attestation. {context}, Error: '{e}'.\nHelp: Run 'gpg --export --armor {builder} > {builder_key} && git add {builder_key}'"))?;
+        for file in [&builder_key, att, &sig_path(att)] {
             let content = std::fs::read_to_string(file).unwrap();
             if !content.chars().all(|c| c.is_ascii()) {
                 return Err(format!("All files must be in ascii format. Make sure to pass --armor to gpg. File: {file}"));
@@ -24,18 +70,23 @@ fn check_attestations(atts: Vec<&str>, mut keys: HashSet<&str>) -> Result<(), St
                 "Too many or too few builder keys considered for import. Key: '{builder_key}', Considered: {c}, Not imported: {n}",c=import_result.considered(),n=import_result.not_imported()
             ));
         }
-        let sig = std::fs::File::open(format!("{att}.asc")).unwrap();
+        let sig = std::fs::File::open(sig_path(att)).unwrap();
         let msg = std::fs::File::open(att).unwrap();
-        let verify_result= ctx.verify_detached(sig, msg)
-            .map_err(|e| format!("Signature does not verify. Attestation: '{att}', Key: '{builder_key}', Error: '{e}'"))?;
+        let verify_result = ctx
+            .verify_detached(sig, msg)
+            .map_err(|e| format!("Signature does not verify. {context}, Error: '{e}'"))?;
         println!("{:?}", verify_result);
         let sigs = verify_result.signatures().collect::<Vec<_>>();
         if sigs.len() != 1 {
-            return Err(format!("Too many or too few signatures. Attestation: '{att}', Key: '{builder_key}, Sigs len: {l}",l=sigs.len()));
+            return Err(format!(
+                "Too many or too few signatures. {context}, Sigs len: {l}",
+                l = sigs.len()
+            ));
         }
-        sigs.first().unwrap().status().map_err(|e| {
-            format!("Signature error. Attestation: '{att}', Key: '{builder_key}', Error: '{e}'")
-        })?;
+        sigs.first()
+            .unwrap()
+            .status()
+            .map_err(|e| format!("Signature error. {context}, Error: '{e}'"))?;
     }
     if !keys.is_empty() {
         return Err(format!(
@@ -65,21 +116,13 @@ fn check(touched_files: &str) -> Result<(Vec<&str>, HashSet<&str>), String> {
         }
         if let Some(path) = attestation_regex.captures(file) {
             attestations
-                .entry(path.get(1).unwrap().as_str())
+                .entry(capture(&path, 1))
                 .or_insert_with(Vec::new)
-                .push(path.get(2).unwrap().as_str());
-            if status != "A" {
-                return Err(format!(
-                    "File status for attestation is not 'A' (for add): '{status}' '{file}'"
-                ));
-            }
+                .push(capture(&path, 2));
+            check_status(status, file, "attestation", &["A"])?;
         } else if let Some(path) = builder_key_regex.captures(file) {
-            assert!(builder_keys.insert(path.get(1).unwrap().as_str()));
-            if status != "A" && status != "M" {
-                return Err(format!(
-                    "File status for builder key is not 'A' (for add) or 'M' (for modified): '{status}' '{file}'"
-                ));
-            }
+            assert!(builder_keys.insert(capture(&path, 1)));
+            check_status(status, file, "builder key", &["A", "M"])?;
         } else {
             return Err(format!("Touched unknown file '{file}'"));
         }
@@ -104,8 +147,8 @@ fn main() {
         .expect("git error");
     assert!(git_diff.status.success());
     let touched_files = String::from_utf8(git_diff.stdout).expect("Invalid utf8");
-    let (atts, builder_keys) = check(&touched_files).unwrap_or_else(|e| panic!("ci check failed:\n\n{e}\n\n"));
-    check_attestations(atts, builder_keys).unwrap_or_else(|e| panic!("ci check failed:\n\n{e}\n\n"));
+    let (atts, builder_keys) = or_fail(check(&touched_files));
+    or_fail(check_attestations(atts, builder_keys));
 }
 
 #[test]
