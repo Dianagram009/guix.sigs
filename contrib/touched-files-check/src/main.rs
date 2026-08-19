@@ -1,18 +1,34 @@
 use std::collections::{HashMap, HashSet};
 
+fn read_ascii_file(file: &str, context: &str) -> Result<String, String> {
+    let content = std::fs::read_to_string(file)
+        .map_err(|e| format!("Could not read file. {context}, File: '{file}', Error: '{e}'"))?;
+    if !content.chars().all(|c| c.is_ascii()) {
+        return Err(format!(
+            "All files must be in ascii format. Make sure to pass --armor to gpg. File: {file}"
+        ));
+    }
+    Ok(content)
+}
+
+fn open_file(file: &str, context: &str) -> Result<std::fs::File, String> {
+    std::fs::File::open(file)
+        .map_err(|e| format!("Could not open file. {context}, File: '{file}', Error: '{e}'"))
+}
+
 fn check_attestations(atts: Vec<&str>, mut keys: HashSet<&str>) -> Result<(), String> {
     for att in atts {
-        let mut ctx = gpgme::Context::from_protocol(gpgme::Protocol::OpenPgp).expect("gpgme error");
-        let builder = att.split('/').nth(1).unwrap();
+        let mut ctx = gpgme::Context::from_protocol(gpgme::Protocol::OpenPgp)
+            .map_err(|e| format!("Could not create gpgme context. Error: '{e}'"))?;
+        let builder = att.split('/').nth(1).ok_or_else(|| {
+            format!("Attestation path does not contain a builder directory. Attestation: '{att}'")
+        })?;
         let builder_key = format!("builder-keys/{builder}.gpg");
         keys.remove(&builder_key as &str);
         let builder_key_file = std::fs::File::open(&builder_key)
             .map_err(|e| format!("Builder key not found for attestation. Attestation: '{att}', Key: '{builder_key}', Error: '{e}'.\nHelp: Run 'gpg --export --armor {builder} > {builder_key} && git add {builder_key}'"))?;
         for file in [&builder_key, att, &format!("{att}.asc")] {
-            let content = std::fs::read_to_string(file).unwrap();
-            if !content.chars().all(|c| c.is_ascii()) {
-                return Err(format!("All files must be in ascii format. Make sure to pass --armor to gpg. File: {file}"));
-            }
+            read_ascii_file(file, &format!("Attestation: '{att}'"))?;
         }
 
         let import_result = ctx
@@ -24,8 +40,9 @@ fn check_attestations(atts: Vec<&str>, mut keys: HashSet<&str>) -> Result<(), St
                 "Too many or too few builder keys considered for import. Key: '{builder_key}', Considered: {c}, Not imported: {n}",c=import_result.considered(),n=import_result.not_imported()
             ));
         }
-        let sig = std::fs::File::open(format!("{att}.asc")).unwrap();
-        let msg = std::fs::File::open(att).unwrap();
+        let att_context = format!("Attestation: '{att}'");
+        let sig = open_file(&format!("{att}.asc"), &att_context)?;
+        let msg = open_file(att, &att_context)?;
         let verify_result= ctx.verify_detached(sig, msg)
             .map_err(|e| format!("Signature does not verify. Attestation: '{att}', Key: '{builder_key}', Error: '{e}'"))?;
         println!("{:?}", verify_result);
@@ -33,9 +50,12 @@ fn check_attestations(atts: Vec<&str>, mut keys: HashSet<&str>) -> Result<(), St
         if sigs.len() != 1 {
             return Err(format!("Too many or too few signatures. Attestation: '{att}', Key: '{builder_key}, Sigs len: {l}",l=sigs.len()));
         }
-        sigs.first().unwrap().status().map_err(|e| {
-            format!("Signature error. Attestation: '{att}', Key: '{builder_key}', Error: '{e}'")
-        })?;
+        sigs.first()
+            .ok_or_else(|| format!("No signature found. Attestation: '{att}'"))?
+            .status()
+            .map_err(|e| {
+                format!("Signature error. Attestation: '{att}', Key: '{builder_key}', Error: '{e}'")
+            })?;
     }
     if !keys.is_empty() {
         return Err(format!(
@@ -47,14 +67,22 @@ fn check_attestations(atts: Vec<&str>, mut keys: HashSet<&str>) -> Result<(), St
 }
 
 fn check(touched_files: &str) -> Result<(Vec<&str>, HashSet<&str>), String> {
-    let attestation_regex = regex::Regex::new("^([^/]+/[^/]+/[^/]+.SHA256SUMS)(|.asc)$").unwrap();
+    let attestation_regex = regex::Regex::new("^([^/]+/[^/]+/[^/]+.SHA256SUMS)(|.asc)$")
+        .map_err(|e| format!("Invalid attestation regex. Error: '{e}'"))?;
     let mut attestations = HashMap::new();
-    let builder_key_regex = regex::Regex::new("^(builder-keys/[^/]+.gpg)$").unwrap();
+    let builder_key_regex = regex::Regex::new("^(builder-keys/[^/]+.gpg)$")
+        .map_err(|e| format!("Invalid builder key regex. Error: '{e}'"))?;
     let mut builder_keys = HashSet::new();
     for line in touched_files.lines() {
         let (status, file) = {
             let mut l = line.split_whitespace();
-            (l.next().unwrap(), l.next().unwrap())
+            let status = l
+                .next()
+                .ok_or_else(|| format!("Could not parse status from git diff line: '{line}'"))?;
+            let file = l
+                .next()
+                .ok_or_else(|| format!("Could not parse file name from git diff line: '{line}'"))?;
+            (status, file)
         };
         println!("Touched file: {status} {file}");
         if ["README.md", "contrib/", ".github/"]
@@ -64,17 +92,25 @@ fn check(touched_files: &str) -> Result<(Vec<&str>, HashSet<&str>), String> {
             continue;
         }
         if let Some(path) = attestation_regex.captures(file) {
+            let (Some(att), Some(suffix)) = (path.get(1), path.get(2)) else {
+                return Err(format!("Could not parse attestation path '{file}'"));
+            };
             attestations
-                .entry(path.get(1).unwrap().as_str())
+                .entry(att.as_str())
                 .or_insert_with(Vec::new)
-                .push(path.get(2).unwrap().as_str());
+                .push(suffix.as_str());
             if status != "A" {
                 return Err(format!(
                     "File status for attestation is not 'A' (for add): '{status}' '{file}'"
                 ));
             }
         } else if let Some(path) = builder_key_regex.captures(file) {
-            assert!(builder_keys.insert(path.get(1).unwrap().as_str()));
+            let Some(key) = path.get(1) else {
+                return Err(format!("Could not parse builder key path '{file}'"));
+            };
+            if !builder_keys.insert(key.as_str()) {
+                return Err(format!("Builder key touched more than once: '{file}'"));
+            }
             if status != "A" && status != "M" {
                 return Err(format!(
                     "File status for builder key is not 'A' (for add) or 'M' (for modified): '{status}' '{file}'"
@@ -94,18 +130,32 @@ fn check(touched_files: &str) -> Result<(Vec<&str>, HashSet<&str>), String> {
     Ok((attestations.into_keys().collect(), builder_keys))
 }
 
-fn main() {
+fn run() -> Result<(), String> {
     let diff_range = std::env::args()
         .nth(1)
-        .expect("Missing diff_range argument");
+        .ok_or_else(|| "Missing diff_range argument".to_string())?;
     let git_diff = std::process::Command::new("git")
         .args(["diff", "--no-commit-id", "--name-status", &diff_range])
         .output()
-        .expect("git error");
-    assert!(git_diff.status.success());
-    let touched_files = String::from_utf8(git_diff.stdout).expect("Invalid utf8");
-    let (atts, builder_keys) = check(&touched_files).unwrap_or_else(|e| panic!("ci check failed:\n\n{e}\n\n"));
-    check_attestations(atts, builder_keys).unwrap_or_else(|e| panic!("ci check failed:\n\n{e}\n\n"));
+        .map_err(|e| format!("Could not run git. Diff range: '{diff_range}', Error: '{e}'"))?;
+    if !git_diff.status.success() {
+        return Err(format!(
+            "git diff failed. Diff range: '{diff_range}', Status: {s}, Stderr: '{e}'",
+            s = git_diff.status,
+            e = String::from_utf8_lossy(&git_diff.stderr).trim()
+        ));
+    }
+    let touched_files = String::from_utf8(git_diff.stdout)
+        .map_err(|e| format!("git diff output is not valid utf8. Error: '{e}'"))?;
+    let (atts, builder_keys) = check(&touched_files)?;
+    check_attestations(atts, builder_keys)
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("ci check failed:\n\n{e}\n");
+        std::process::exit(1);
+    }
 }
 
 #[test]
@@ -117,7 +167,7 @@ fn test_check() {
     );
     assert_eq!(
         check("A 22.0/user/all.SHA256SUMS\nA 22.0/user/all.SHA256SUMS.ask").unwrap_err(),
-        "Added unknown file '22.0/user/all.SHA256SUMS.ask'"
+        "Touched unknown file '22.0/user/all.SHA256SUMS.ask'"
     );
     assert_eq!(
         check("A 22.0/user/all.SHA256SUMS").unwrap_err(),
@@ -134,5 +184,13 @@ fn test_check() {
     assert_eq!(
         check("M builder-keys/user.gpg"),
         Ok((vec![], HashSet::from(["builder-keys/user.gpg"])))
+    );
+    assert_eq!(
+        check("A").unwrap_err(),
+        "Could not parse file name from git diff line: 'A'"
+    );
+    assert_eq!(
+        check("M builder-keys/user.gpg\nM builder-keys/user.gpg").unwrap_err(),
+        "Builder key touched more than once: 'builder-keys/user.gpg'"
     );
 }
