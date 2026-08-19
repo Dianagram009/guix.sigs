@@ -1,7 +1,15 @@
 import glob
+import re
 import string
 import argparse
 import subprocess
+
+# The summary is rendered into a comment on the pull request, so everything
+# read from the (untrusted) attestation files has to be validated before it is
+# used. Otherwise a crafted file name or hash could break out of the markdown
+# code block and inject arbitrary content into the comment.
+SHASUM_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._+/-]*)$")
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 
 USERNAME_ALPHABET = list(string.ascii_letters)
 SYMBOLS = ["◆", "▞", "▄", "▀", "▌", "▐", "▚"]
@@ -29,7 +37,10 @@ def changed_files(diffrange):
             path_parts = line.split("/")
             if len(path_parts) == 3:
                 # <release>/<user>/<SHASUM file>
-                release, _, filename = path_parts
+                release, user, filename = path_parts
+                for part in (release, user, filename):
+                    if not SAFE_NAME_RE.match(part):
+                        raise ValueError(f"Unexpected path component in '{line}'")
                 changed_files.add((release, filename))
     return changed_files
 
@@ -42,6 +53,8 @@ def read_files(changed_files):
         files = glob.glob(f"{release}/*/{filename}")
         for file in files:
             user = file.split("/")[1]
+            if not SAFE_NAME_RE.match(user):
+                raise ValueError(f"Unexpected builder name in '{file}'")
             with open(file) as f:
                 if filename not in data[release]:
                     data[release][filename] = {}
@@ -51,7 +64,10 @@ def read_files(changed_files):
                     if len(line.strip()) == 0:
                         continue
 
-                    hashsum, artifact = line.strip().split("  ")
+                    match = SHASUM_LINE_RE.match(line.strip())
+                    if match is None:
+                        raise ValueError(f"Malformed line in {file}: '{line.strip()}'")
+                    hashsum, artifact = match.groups()
                     data[release][filename][user][artifact] = hashsum
 
                     # Lint

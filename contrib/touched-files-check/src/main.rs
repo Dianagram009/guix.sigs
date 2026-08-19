@@ -47,9 +47,14 @@ fn check_attestations(atts: Vec<&str>, mut keys: HashSet<&str>) -> Result<(), St
 }
 
 fn check(touched_files: &str) -> Result<(Vec<&str>, HashSet<&str>), String> {
-    let attestation_regex = regex::Regex::new("^([^/]+/[^/]+/[^/]+.SHA256SUMS)(|.asc)$").unwrap();
+    // Path components are restricted to a safe character set, so that a
+    // builder name can not escape the repository layout (for example via '..')
+    // when it is interpolated into the builder key path.
+    let name = "[A-Za-z0-9][A-Za-z0-9._+-]*";
+    let attestation_regex =
+        regex::Regex::new(&format!("^({name}/{name}/{name}\\.SHA256SUMS)(|\\.asc)$")).unwrap();
     let mut attestations = HashMap::new();
-    let builder_key_regex = regex::Regex::new("^(builder-keys/[^/]+.gpg)$").unwrap();
+    let builder_key_regex = regex::Regex::new(&format!("^(builder-keys/{name}\\.gpg)$")).unwrap();
     let mut builder_keys = HashSet::new();
     for line in touched_files.lines() {
         let (status, file) = {
@@ -104,8 +109,10 @@ fn main() {
         .expect("git error");
     assert!(git_diff.status.success());
     let touched_files = String::from_utf8(git_diff.stdout).expect("Invalid utf8");
-    let (atts, builder_keys) = check(&touched_files).unwrap_or_else(|e| panic!("ci check failed:\n\n{e}\n\n"));
-    check_attestations(atts, builder_keys).unwrap_or_else(|e| panic!("ci check failed:\n\n{e}\n\n"));
+    let (atts, builder_keys) =
+        check(&touched_files).unwrap_or_else(|e| panic!("ci check failed:\n\n{e}\n\n"));
+    check_attestations(atts, builder_keys)
+        .unwrap_or_else(|e| panic!("ci check failed:\n\n{e}\n\n"));
 }
 
 #[test]
@@ -117,7 +124,19 @@ fn test_check() {
     );
     assert_eq!(
         check("A 22.0/user/all.SHA256SUMS\nA 22.0/user/all.SHA256SUMS.ask").unwrap_err(),
-        "Added unknown file '22.0/user/all.SHA256SUMS.ask'"
+        "Touched unknown file '22.0/user/all.SHA256SUMS.ask'"
+    );
+    assert_eq!(
+        check("A 22.0/../all.SHA256SUMS\nA 22.0/../all.SHA256SUMS.asc").unwrap_err(),
+        "Touched unknown file '22.0/../all.SHA256SUMS'"
+    );
+    assert_eq!(
+        check("A 22.0/user/allxSHA256SUMS").unwrap_err(),
+        "Touched unknown file '22.0/user/allxSHA256SUMS'"
+    );
+    assert_eq!(
+        check("A builder-keys/../user.gpg").unwrap_err(),
+        "Touched unknown file 'builder-keys/../user.gpg'"
     );
     assert_eq!(
         check("A 22.0/user/all.SHA256SUMS").unwrap_err(),
