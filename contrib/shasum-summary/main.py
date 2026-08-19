@@ -1,5 +1,6 @@
 import glob
 import string
+import sys
 import argparse
 import subprocess
 
@@ -9,14 +10,30 @@ SYMBOL_MATCH = "█"
 SYMBOL_MISSING = "X"
 
 
+class SummaryError(Exception):
+    """Error aborting the summary with a readable message instead of a traceback."""
+
+
+def warn(message):
+    print(f"shasum-summary warning: {message}", file=sys.stderr)
+
+
 def changed_files(diffrange):
     changed_files = set()
-    p = subprocess.run(
-        ["git", "diff", "--no-commit-id", "--name-only", diffrange],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    try:
+        p = subprocess.run(
+            ["git", "diff", "--no-commit-id", "--name-only", diffrange],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except FileNotFoundError as e:
+        raise SummaryError(f"could not run git: {e}") from e
+    except subprocess.CalledProcessError as e:
+        raise SummaryError(
+            f"git diff failed for diff-range {diffrange!r} "
+            f"(exit code {e.returncode}): {(e.stderr or '').strip()}"
+        ) from e
     git_changed_files = p.stdout.strip().split("\n")
     for line in git_changed_files:
         # filter out changed files where the path does not start with a number
@@ -40,24 +57,45 @@ def read_files(changed_files):
         if release not in data:
             data[release] = {}
         files = glob.glob(f"{release}/*/{filename}")
+        if not files:
+            warn(f"no file matches {release}/*/{filename}, skipping it")
+            continue
         for file in files:
             user = file.split("/")[1]
-            with open(file) as f:
+            try:
+                f = open(file)
+            except OSError as e:
+                raise SummaryError(f"could not read {file}: {e}") from e
+            with f:
                 if filename not in data[release]:
                     data[release][filename] = {}
                 data[release][filename][user] = {}
 
-                for line in f.readlines():
+                for lineno, line in enumerate(f, start=1):
                     if len(line.strip()) == 0:
                         continue
 
-                    hashsum, artifact = line.strip().split("  ")
+                    parts = line.strip().split("  ")
+                    if len(parts) != 2:
+                        raise SummaryError(
+                            f"{file}:{lineno}: expected '<hash>  <artifact>', "
+                            f"got {line.strip()!r}"
+                        )
+                    hashsum, artifact = parts
                     data[release][filename][user][artifact] = hashsum
 
                     # Lint
-                    assert release in artifact, f"{filename}: {artifact} does not contain release version {release}"
-                    if "codesignatures" in artifact:
-                        assert f"codesignatures-{release}" in artifact, f"{filename}: {artifact} signatures attached from incorrect tag"
+                    if release not in artifact:
+                        raise SummaryError(
+                            f"{file}:{lineno}: {artifact} does not contain release version {release}"
+                        )
+                    if (
+                        "codesignatures" in artifact
+                        and f"codesignatures-{release}" not in artifact
+                    ):
+                        raise SummaryError(
+                            f"{file}:{lineno}: {artifact} signatures attached from incorrect tag"
+                        )
     return data
 
 
@@ -85,12 +123,14 @@ def print_summaries(data):
                         artifacts[artifact][hashsum] = 0
                     artifacts[artifact][hashsum] += 1
 
+            if not artifacts:
+                warn(f"no artifacts listed in any {filename} of release {release}")
+                continue
+
             SHORT_ARTIFACT_REPLACE = f"bitcoin-{release}-"
             artifact_max_length = max(
-                [
-                    len(artifact.replace(SHORT_ARTIFACT_REPLACE, ""))
-                    for artifact in artifacts
-                ]
+                len(artifact.replace(SHORT_ARTIFACT_REPLACE, ""))
+                for artifact in artifacts
             )
 
             text = f"`{filename}` summary for release `{release}`\n"
@@ -132,9 +172,13 @@ def main():
     )
     args = parser.parse_args()
 
-    changed_shasum_files = changed_files(args.diffrange)
-    data = read_files(changed_shasum_files)
-    print_summaries(data)
+    try:
+        changed_shasum_files = changed_files(args.diffrange)
+        data = read_files(changed_shasum_files)
+        print_summaries(data)
+    except SummaryError as e:
+        print(f"shasum-summary failed: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

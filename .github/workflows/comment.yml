@@ -28,14 +28,18 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             const fs = require('fs');
-            let issue_number = Number(fs.readFileSync('./issue-number', 'utf8').trim());
-            let comment = fs.readFileSync('./comment', 'utf8').trim();
+            const issue_number = Number(fs.readFileSync('./issue-number', 'utf8').trim());
+            if (!Number.isInteger(issue_number) || issue_number <= 0) {
+              core.setFailed(`Invalid issue number in artifact: '${issue_number}'`);
+              return;
+            }
+            const comment = fs.readFileSync('./comment', 'utf8').trim();
 
             if (comment.length > 0) {
-              github.rest.issues.createComment({
+              await github.rest.issues.createComment({
                 issue_number: issue_number,
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                body: "${{ github.event.pull_request.head.sha }}\n\n" + comment
+                body: "${{ github.event.workflow_run.head_sha }}\n\n" + comment
               });
             }
