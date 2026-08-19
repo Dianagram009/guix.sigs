@@ -2,6 +2,7 @@ import glob
 import string
 import argparse
 import subprocess
+from collections import defaultdict
 
 USERNAME_ALPHABET = list(string.ascii_letters)
 SYMBOLS = ["◆", "▞", "▄", "▀", "▌", "▐", "▚"]
@@ -9,16 +10,32 @@ SYMBOL_MATCH = "█"
 SYMBOL_MISSING = "X"
 
 
-def changed_files(diffrange):
-    changed_files = set()
+def nested_dict():
+    """Dict that creates missing intermediate levels on access."""
+    return defaultdict(nested_dict)
+
+
+def user_symbol(idx):
+    return USERNAME_ALPHABET[idx % len(USERNAME_ALPHABET)]
+
+
+def short_artifact(artifact, release):
+    return artifact.replace(f"bitcoin-{release}-", "")
+
+
+def git_diff(*args):
     p = subprocess.run(
-        ["git", "diff", "--no-commit-id", "--name-only", diffrange],
+        ["git", "diff", "--no-commit-id", *args],
         capture_output=True,
         text=True,
         check=True,
     )
-    git_changed_files = p.stdout.strip().split("\n")
-    for line in git_changed_files:
+    return p.stdout.strip().split("\n")
+
+
+def changed_files(diffrange):
+    changed_files = set()
+    for line in git_diff("--name-only", diffrange):
         # filter out changed files where the path does not start with a number
         # (as part of the release version) and signatures files (*.asc)
         if (
@@ -35,24 +52,18 @@ def changed_files(diffrange):
 
 
 def read_files(changed_files):
-    data = dict()
+    data = nested_dict()
     for release, filename in changed_files:
-        if release not in data:
-            data[release] = {}
-        files = glob.glob(f"{release}/*/{filename}")
-        for file in files:
+        for file in glob.glob(f"{release}/*/{filename}"):
             user = file.split("/")[1]
+            hashsums = data[release][filename][user]
             with open(file) as f:
-                if filename not in data[release]:
-                    data[release][filename] = {}
-                data[release][filename][user] = {}
-
                 for line in f.readlines():
                     if len(line.strip()) == 0:
                         continue
 
                     hashsum, artifact = line.strip().split("  ")
-                    data[release][filename][user][artifact] = hashsum
+                    hashsums[artifact] = hashsum
 
                     # Lint
                     assert release in artifact, f"{filename}: {artifact} does not contain release version {release}"
@@ -74,41 +85,31 @@ def hash_to_symbol(hash, hashes):
 
 def print_summaries(data):
     for release in sorted(data):
-        for filename in data[release]:
-            artifacts = dict()
-            for user in data[release][filename]:
-                for artifact in data[release][filename][user]:
-                    if artifact not in artifacts:
-                        artifacts[artifact] = dict()
-                    hashsum = data[release][filename][user][artifact]
-                    if hashsum not in artifacts[artifact]:
-                        artifacts[artifact][hashsum] = 0
+        for filename in sorted(data[release]):
+            users = data[release][filename]
+            artifacts = defaultdict(lambda: defaultdict(int))
+            for hashsums in users.values():
+                for artifact, hashsum in hashsums.items():
                     artifacts[artifact][hashsum] += 1
 
-            SHORT_ARTIFACT_REPLACE = f"bitcoin-{release}-"
             artifact_max_length = max(
-                [
-                    len(artifact.replace(SHORT_ARTIFACT_REPLACE, ""))
-                    for artifact in artifacts
-                ]
+                len(short_artifact(artifact, release)) for artifact in artifacts
             )
 
+            user_symbols = [user_symbol(idx) for idx in range(len(users))]
             text = f"`{filename}` summary for release `{release}`\n"
             text += "```\n"
-            text += f"{'User (see mapping below)'.ljust(artifact_max_length, ' ')} {' '.join([USERNAME_ALPHABET[idx % len(USERNAME_ALPHABET)] for idx in range(len(data[release][filename]))]  )}\n"
+            text += f"{'User (see mapping below)'.ljust(artifact_max_length, ' ')} {' '.join(user_symbols)}\n"
             for artifact in sorted(artifacts):
-                short_artifact = artifact.replace(SHORT_ARTIFACT_REPLACE, "")
                 symbols = " ".join(
                     [
-                        hash_to_symbol(
-                            data[release][filename][user][artifact], artifacts[artifact]
-                        )
-                        if artifact in data[release][filename][user]
+                        hash_to_symbol(hashsums[artifact], artifacts[artifact])
+                        if artifact in hashsums
                         else SYMBOL_MISSING
-                        for user in data[release][filename]
+                        for hashsums in users.values()
                     ]
                 )
-                text += f"{short_artifact.ljust(artifact_max_length, ' ')} {symbols}\n"
+                text += f"{short_artifact(artifact, release).ljust(artifact_max_length, ' ')} {symbols}\n"
             text += "```\n\n"
 
             text += "<details><summary>Details</summary>\n"
@@ -117,8 +118,8 @@ def print_summaries(data):
             text += f"- missing hash: `{SYMBOL_MISSING}`\n"
             text += f"- hash mismatch: one of `{'`, `'.join(SYMBOLS)}`\n\n"
             text += "Username mapping:\n"
-            for idx, user in enumerate(data[release][filename]):
-                text += f"- {USERNAME_ALPHABET[idx % len(USERNAME_ALPHABET)]}: {user}\n"
+            for symbol, user in zip(user_symbols, users):
+                text += f"- {symbol}: {user}\n"
             text += "\n</details>\n"
             print(text)
 
